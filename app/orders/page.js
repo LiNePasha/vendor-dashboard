@@ -167,6 +167,7 @@ function updateOrderInvoiceProfit(invoice, order, purchasePriceMap) {
 
   return {
     ...invoice,
+    date: order.date_created || invoice.date,
     items: (invoice.items || []).map((item, index) => {
       const calculatedItem = invoiceItems[index];
       return calculatedItem ? {

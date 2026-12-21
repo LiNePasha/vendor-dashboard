@@ -58,6 +58,28 @@ const formatInventoryCurrency = (value) => (
     : `${Number(value).toLocaleString('en-US', { maximumFractionDigits: 2 })} ج.م`
 );
 
+const getPurchasePriceValue = (product, fallbackPurchasePrices = new Map()) => {
+  if (!product) return 0;
+
+  const metadataPrice = product.meta_data?.find(meta =>
+    meta.key === 'purchase_price' || meta.key === '_purchase_price'
+  )?.value;
+  const directPrice = parsePriceValue(product.purchase_price ?? metadataPrice);
+  if (directPrice > 0) return directPrice;
+
+  return parsePriceValue(fallbackPurchasePrices.get(String(product.id ?? product.wooProductId)));
+};
+
+const getVariationLabel = (variation) => {
+  const attributes = Array.isArray(variation?.attributes)
+    ? variation.attributes
+        .map(attribute => attribute.option || attribute.name || '')
+        .filter(Boolean)
+        .join(' - ')
+    : '';
+  return attributes || variation?.name || variation?.sku || '';
+};
+
 const calculateProductsInventoryValue = (productList = []) => {
   return productList.reduce((total, product) => {
     const quantity = getProductStockQuantity(product);
@@ -273,6 +295,10 @@ export default function ProductsPage() {
   const [inventoryProfit, setInventoryProfit] = useState(null);
   const [calculatingProfit, setCalculatingProfit] = useState(false);
   const [showInventoryProfitReport, setShowInventoryProfitReport] = useState(false);
+  const [companyAuditReport, setCompanyAuditReport] = useState(null);
+  const [showCompanyAuditReport, setShowCompanyAuditReport] = useState(false);
+  const [loadingCompanyAudit, setLoadingCompanyAudit] = useState(false);
+  const [localPurchasePriceIds, setLocalPurchasePriceIds] = useState(() => new Set());
 
   // Admin states
   const [isAdminUser, setIsAdminUser] = useState(false);
@@ -287,6 +313,27 @@ export default function ProductsPage() {
   const [debouncedSearch, setDebouncedSearch] = useState(search);
   const [searchRequestId, setSearchRequestId] = useState(0);
   const abortControllerRef = useState(() => ({ current: null }))[0];
+
+  useEffect(() => {
+    let cancelled = false;
+
+    warehouseStorage.getAllProductsData()
+      .then(localProducts => {
+        if (cancelled) return;
+        setLocalPurchasePriceIds(new Set(
+          localProducts
+            .filter(product => parsePriceValue(product.purchasePrice) > 0)
+            .map(product => String(product.wooProductId))
+        ));
+      })
+      .catch(() => {
+        if (!cancelled) setLocalPurchasePriceIds(new Set());
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // 🔍 Frontend filtering - نظام بحث ذكي مع Scoring (نفس الكاشير)
   const filteredProducts = useMemo(() => {
@@ -304,8 +351,66 @@ export default function ProductsPage() {
       filtered = filtered.filter(product => product.status === filterStatus);
     }
 
+    if (filterImages === 'no-purchase-price') {
+      filtered = filtered.filter(product => {
+        const metadataPurchasePrice = product.meta_data?.find(meta =>
+          meta.key === 'purchase_price' || meta.key === '_purchase_price'
+        )?.value;
+        const directPurchasePrice = parsePriceValue(product.purchase_price ?? metadataPurchasePrice);
+        const variationPurchasePrice = product.type === 'variable' && Array.isArray(product.variations)
+          ? product.variations.some(variation => {
+              const variationMetadataPrice = variation.meta_data?.find(meta =>
+                meta.key === 'purchase_price' || meta.key === '_purchase_price'
+              )?.value;
+              return parsePriceValue(variation.purchase_price ?? variationMetadataPrice) > 0;
+            })
+          : false;
+        const hasLocalPurchasePrice = localPurchasePriceIds.has(String(product.id));
+
+        return directPurchasePrice <= 0 && !variationPurchasePrice && !hasLocalPurchasePrice;
+      });
+    }
+
+    if (filterImages === 'no-purchase-price-with-stock') {
+      filtered = filtered.filter(product => {
+        const metadataPurchasePrice = product.meta_data?.find(meta =>
+          meta.key === 'purchase_price' || meta.key === '_purchase_price'
+        )?.value;
+        const parentPurchasePrice = parsePriceValue(product.purchase_price ?? metadataPurchasePrice);
+        const hasLocalPurchasePrice = localPurchasePriceIds.has(String(product.id));
+        const effectiveParentPurchasePrice = parentPurchasePrice > 0 || hasLocalPurchasePrice;
+
+        if (getProductStockQuantity(product) <= 0) return false;
+
+        if (product.type !== 'variable' || !Array.isArray(product.variations) || product.variations.length === 0) {
+          return !effectiveParentPurchasePrice;
+        }
+
+        const stockedVariations = product.variations.filter(variation =>
+          Number(variation.stock_quantity || 0) > 0
+        );
+        if (stockedVariations.length === 0) {
+          return !effectiveParentPurchasePrice;
+        }
+
+        return stockedVariations.some(variation => {
+          const variationMetadataPrice = variation.meta_data?.find(meta =>
+            meta.key === 'purchase_price' || meta.key === '_purchase_price'
+          )?.value;
+          const variationPurchasePrice = parsePriceValue(
+            variation.purchase_price ?? variationMetadataPrice
+          );
+          return !effectiveParentPurchasePrice && variationPurchasePrice <= 0;
+        });
+      });
+    }
+
     // 🖼️ فلترة حسب الصور - المنتجات بدون صور
-    if (filterImages !== 'all') {
+    if (
+      filterImages !== 'all' &&
+      filterImages !== 'no-purchase-price' &&
+      filterImages !== 'no-purchase-price-with-stock'
+    ) {
       filtered = filtered.filter(product => {
         // تحقق بس من صورة المنتج الأساسية (مش المتغيرات لأنها مش محملة في الليست)
         const hasNoImage = !product.images || 
@@ -396,7 +501,7 @@ export default function ProductsPage() {
     }
 
     return filtered;
-  }, [products, category, filterStatus, filterImages, debouncedSearch]);
+  }, [products, category, filterStatus, filterImages, debouncedSearch, localPurchasePriceIds]);
 
   // 🔥 إضافة unique keys للمنتجات (مثل الكاشير تماماً)
   const productsWithUniqueKeys = useMemo(() => {
@@ -768,6 +873,119 @@ export default function ProductsPage() {
     });
   };
 
+  const handleCompanyAudit = async () => {
+    setLoadingCompanyAudit(true);
+    try {
+      const localProducts = await warehouseStorage.getAllProductsData();
+      const localPurchasePrices = new Map();
+      localProducts.forEach(product => {
+        const purchasePrice = parsePriceValue(product.purchasePrice);
+        if (purchasePrice > 0) {
+          localPurchasePrices.set(String(product.wooProductId), purchasePrice);
+        }
+      });
+
+      const allProductsById = new Map();
+      let pageNumber = 1;
+      let totalPagesFromApi = 1;
+
+      do {
+        const params = new URLSearchParams({
+          all: 'true',
+          per_page: '100',
+          page: String(pageNumber),
+          _t: String(Date.now())
+        });
+        if (selectedVendorId) params.set('vendor_id', selectedVendorId);
+
+        const response = await fetch(`/api/cashier/initial?${params.toString()}`, {
+          credentials: 'include',
+          cache: 'no-store'
+        });
+        if (!response.ok) throw new Error('تعذر جلب كل المنتجات للجرد');
+
+        const data = await response.json();
+        const pageProducts = Array.isArray(data.products) ? data.products : [];
+        const previousCount = allProductsById.size;
+        pageProducts.forEach(product => allProductsById.set(String(product.id), product));
+
+        totalPagesFromApi = Math.max(1, Number(data.pagination?.totalPages) || 1);
+        if (selectedVendorId && totalPagesFromApi === 1) break;
+        if (allProductsById.size === previousCount && pageNumber > 1) break;
+        if (pageProducts.length < 100 && pageNumber >= totalPagesFromApi) break;
+        pageNumber++;
+      } while (pageNumber <= totalPagesFromApi);
+
+      const productsForAudit = [...allProductsById.values()];
+      const reportRows = [];
+
+      productsForAudit.forEach(product => {
+        const parentPurchasePrice = getPurchasePriceValue(product, localPurchasePrices);
+        const variations = product.type === 'variable' && Array.isArray(product.variations)
+          ? product.variations
+          : [];
+
+        const buildRow = (item, isVariation = false) => {
+          const variationPurchasePrice = isVariation
+            ? parsePriceValue(item.purchase_price) ||
+              parsePriceValue(item.meta_data?.find(meta =>
+                meta.key === 'purchase_price' || meta.key === '_purchase_price'
+              )?.value)
+            : 0;
+          const purchasePrice = variationPurchasePrice || parentPurchasePrice;
+          const sellingPrice = parsePriceValue(
+            item.sale_price || item.price || item.regular_price
+          );
+          const stockQuantity = Number(item.stock_quantity || 0);
+          const salesValue = sellingPrice > 0 ? sellingPrice * stockQuantity : 0;
+          const costValue = purchasePrice > 0 ? purchasePrice * stockQuantity : null;
+
+          return {
+            id: item.id || product.id,
+            name: isVariation
+              ? `${product.name || 'منتج'}${getVariationLabel(item) ? ` - ${getVariationLabel(item)}` : ''}`
+              : product.name || 'منتج بدون اسم',
+            sku: item.sku || product.sku || '',
+            category: product.categories?.map(category => category.name).filter(Boolean).join('، ') || '—',
+            status: product.status || '—',
+            type: isVariation ? 'متغير' : (product.type || 'simple'),
+            stockQuantity,
+            sellingPrice,
+            purchasePrice,
+            salesValue,
+            costValue,
+            profit: purchasePrice > 0 && sellingPrice > 0 ? (sellingPrice - purchasePrice) * stockQuantity : null
+          };
+        };
+
+        if (variations.length > 0) {
+          variations.forEach(variation => {
+            const row = buildRow(variation, true);
+            if (row.stockQuantity > 0) reportRows.push(row);
+          });
+        } else {
+          const row = buildRow(product);
+          if (row.stockQuantity > 0) reportRows.push(row);
+        }
+      });
+
+      const report = {
+        generatedAt: new Date().toISOString(),
+        rows: reportRows.sort((a, b) => a.name.localeCompare(b.name, 'ar')),
+        productCount: allProductsById.size,
+        rowCount: reportRows.length
+      };
+      setCompanyAuditReport(report);
+      setShowCompanyAuditReport(true);
+    } catch (error) {
+      console.error('Error building company audit report:', error);
+      setToast({ message: `❌ تعذر إنشاء تقرير جرد الشركة: ${error.message}`, type: 'error' });
+      setTimeout(() => setToast(null), 5000);
+    } finally {
+      setLoadingCompanyAudit(false);
+    }
+  };
+
   const handleCalculateInventoryProfit = async () => {
     setCalculatingProfit(true);
     try {
@@ -811,6 +1029,15 @@ export default function ProductsPage() {
               </p>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 md:flex gap-2 flex-wrap">
+              <button
+                onClick={handleCompanyAudit}
+                disabled={loadingCompanyAudit || loading}
+                className="bg-gradient-to-r from-slate-700 to-gray-900 text-white px-3 sm:px-5 py-2.5 rounded-lg hover:from-slate-800 hover:to-black transition-all shadow-md hover:shadow-lg font-semibold flex items-center justify-center gap-2 text-sm disabled:opacity-60 disabled:cursor-not-allowed"
+                title="تقرير جرد شامل لكل المنتجات وأسعارها وأرباح المخزون"
+              >
+                <span className="text-lg">{loadingCompanyAudit ? '⏳' : '🧾'}</span>
+                <span>{loadingCompanyAudit ? 'جاري تجهيز الجرد...' : 'جرد الشركة'}</span>
+              </button>
               <button
                 onClick={handleCalculateInventoryValue}
                 className="bg-gradient-to-r from-emerald-600 to-teal-700 text-white px-3 sm:px-5 py-2.5 rounded-lg hover:from-emerald-700 hover:to-teal-800 transition-all shadow-md hover:shadow-lg font-semibold flex items-center justify-center gap-2 text-sm"
@@ -1055,6 +1282,191 @@ export default function ProductsPage() {
           </div>
         )}
 
+        {showCompanyAuditReport && companyAuditReport && (
+          <div
+            id="company-audit-overlay"
+            className="fixed inset-0 z-[10001] flex items-center justify-center bg-black/60 backdrop-blur-sm p-2 sm:p-5"
+            onClick={() => setShowCompanyAuditReport(false)}
+          >
+            <section
+              id="company-audit-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="company-audit-title"
+              className="w-full max-w-[1500px] max-h-[95vh] bg-white rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+              onClick={event => event.stopPropagation()}
+            >
+              <header className="flex items-start justify-between gap-4 p-4 sm:p-6 border-b border-gray-200 bg-slate-50 no-print">
+                <div>
+                  <h2 id="company-audit-title" className="text-xl sm:text-2xl font-black text-gray-900">
+                    جرد الشركة
+                  </h2>
+                  <p className="text-sm text-gray-600 mt-1">
+                    تقرير شامل — {companyAuditReport.productCount} منتج رئيسي، {companyAuditReport.rowCount} سطر
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="bg-slate-800 hover:bg-slate-900 text-white px-4 py-2 rounded-lg text-sm font-bold"
+                  >
+                    طباعة / PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowCompanyAuditReport(false)}
+                    aria-label="إغلاق التقرير"
+                    className="shrink-0 w-10 h-10 rounded-full bg-white border border-gray-200 text-gray-600 hover:bg-gray-100 text-2xl leading-none"
+                  >
+                    ×
+                  </button>
+                </div>
+              </header>
+
+              <div className="hidden print:block p-6 pb-2">
+                <h1 className="text-2xl font-black text-center">تقرير جرد الشركة</h1>
+                <p className="text-center text-sm mt-1">
+                  تاريخ التقرير: {new Date(companyAuditReport.generatedAt).toLocaleString('ar-EG')} — {companyAuditReport.productCount} منتج رئيسي، {companyAuditReport.rowCount} سطر
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 p-4 sm:px-6 border-b border-gray-100 no-print">
+                <div className="rounded-xl bg-slate-50 p-3">
+                  <p className="text-xs text-slate-700">المنتجات الرئيسية</p>
+                  <p className="font-black text-lg">{companyAuditReport.productCount}</p>
+                </div>
+                <div className="rounded-xl bg-slate-50 p-3">
+                  <p className="text-xs text-slate-700">أسطر التقرير</p>
+                  <p className="font-black text-lg">{companyAuditReport.rowCount}</p>
+                </div>
+                <div className="rounded-xl bg-blue-50 p-3">
+                  <p className="text-xs text-blue-700">إجمالي كمية المخزون</p>
+                  <p className="font-black text-lg">
+                    {companyAuditReport.rows.reduce((sum, row) => sum + row.stockQuantity, 0)} قطعة
+                  </p>
+                </div>
+                <div className="rounded-xl bg-emerald-50 p-3">
+                  <p className="text-xs text-emerald-700">قيمة بيع المخزون المسعّر</p>
+                  <p className="font-black text-lg">
+                    {formatInventoryCurrency(companyAuditReport.rows.reduce((sum, row) => sum + row.salesValue, 0))}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-violet-50 p-3">
+                  <p className="text-xs text-violet-700">إجمالي تكلفة المخزون المسعّر</p>
+                  <p className="font-black text-lg">
+                    {formatInventoryCurrency(companyAuditReport.rows.reduce((sum, row) =>
+                      sum + (row.costValue === null ? 0 : row.costValue), 0
+                    ))}
+                  </p>
+                </div>
+                <div className="rounded-xl bg-amber-50 p-3">
+                  <p className="text-xs text-amber-700">أسطر سعر شراء غير مسجل</p>
+                  <p className="font-black text-lg">
+                    {companyAuditReport.rows.filter(row => row.purchasePrice <= 0).length}
+                  </p>
+                </div>
+              </div>
+
+              <div className="overflow-auto flex-1">
+                <table className="min-w-[1250px] w-full text-sm text-right">
+                  <thead className="sticky top-0 bg-slate-100 text-slate-700 z-10">
+                    <tr>
+                      <th className="px-3 py-3 font-bold">المنتج / المتغير</th>
+                      <th className="px-3 py-3 font-bold">SKU</th>
+                      <th className="px-3 py-3 font-bold">التصنيف</th>
+                      <th className="px-3 py-3 font-bold">الحالة</th>
+                      <th className="px-3 py-3 font-bold">الكمية</th>
+                      <th className="px-3 py-3 font-bold">سعر البيع</th>
+                      <th className="px-3 py-3 font-bold">سعر الشراء</th>
+                      <th className="px-3 py-3 font-bold">قيمة البيع</th>
+                      <th className="px-3 py-3 font-bold">التكلفة</th>
+                      <th className="px-3 py-3 font-bold">الربح</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {companyAuditReport.rows.map((row, index) => (
+                      <tr key={`${row.id}-${index}`} className="hover:bg-slate-50">
+                        <td className="px-3 py-2.5 font-bold text-gray-900">{row.name}</td>
+                        <td className="px-3 py-2.5 whitespace-nowrap text-gray-600">{row.sku || '—'}</td>
+                        <td className="px-3 py-2.5 text-gray-600">{row.category}</td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">{row.status}</td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">{row.stockQuantity} قطعة</td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          {row.sellingPrice > 0 ? formatInventoryCurrency(row.sellingPrice) : 'لسا متكتبش'}
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          {row.purchasePrice > 0 ? formatInventoryCurrency(row.purchasePrice) : 'لسا متكتبش'}
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">{formatInventoryCurrency(row.salesValue)}</td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          {row.costValue === null ? 'لسا متكتبش' : formatInventoryCurrency(row.costValue)}
+                        </td>
+                        <td className={`px-3 py-2.5 whitespace-nowrap font-bold ${row.profit === null ? 'text-gray-400' : row.profit >= 0 ? 'text-green-700' : 'text-red-700'}`}>
+                          {row.profit === null ? '—' : formatInventoryCurrency(row.profit)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <footer className="flex items-center justify-between gap-3 p-4 sm:px-6 border-t border-gray-200 bg-gray-50 no-print">
+                <p className="text-xs text-gray-500">
+                  الربح = (سعر البيع − سعر الشراء) × الكمية المتاحة.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowCompanyAuditReport(false)}
+                  className="bg-gray-800 hover:bg-gray-900 text-white px-5 py-2 rounded-lg font-semibold"
+                >
+                  إغلاق
+                </button>
+              </footer>
+            </section>
+          </div>
+        )}
+
+        <style jsx global>{`
+          @media print {
+            body * {
+              visibility: hidden;
+            }
+            #company-audit-overlay,
+            #company-audit-overlay * {
+              visibility: visible;
+            }
+            #company-audit-overlay {
+              position: absolute !important;
+              inset: 0 !important;
+              background: white !important;
+              padding: 0 !important;
+            }
+            #company-audit-modal {
+              max-height: none !important;
+              max-width: none !important;
+              width: 100% !important;
+              overflow: visible !important;
+              box-shadow: none !important;
+              border-radius: 0 !important;
+            }
+            #company-audit-modal .no-print {
+              display: none !important;
+            }
+            #company-audit-modal .overflow-auto {
+              overflow: visible !important;
+            }
+            #company-audit-modal table {
+              min-width: 0 !important;
+              font-size: 8px !important;
+            }
+            #company-audit-modal th,
+            #company-audit-modal td {
+              padding: 3px !important;
+            }
+          }
+        `}</style>
+
         {/* Search & Filter */}
         <div className="mb-6 bg-white rounded-xl shadow-sm p-4 border border-gray-100">
           <div className="flex flex-col gap-3">
@@ -1128,6 +1540,8 @@ export default function ProductsPage() {
                 <option value="no-images">🚫 بدون صور (الكل)</option>
                 <option value="no-images-with-stock">🚫📦 بدون صور وفيه كمية</option>
                 <option value="no-images-out-of-stock">🚫❌ بدون صور ونفذت الكمية</option>
+                <option value="no-purchase-price">💲 بدون سعر شراء</option>
+                <option value="no-purchase-price-with-stock">💲📦 بدون سعر شراء وفيه مخزون</option>
               </select>
               {/* Admin: Vendor Selector */}
               {isAdminUser && (

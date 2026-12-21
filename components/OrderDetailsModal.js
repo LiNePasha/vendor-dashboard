@@ -301,10 +301,31 @@ export default function OrderDetailsModal({
   const handleRegisterInvoice = async () => {
     setRegisteringInvoice(true);
     try {
+      const orderCreatedAt = order.date_created;
+      if (!orderCreatedAt || Number.isNaN(Date.parse(orderCreatedAt))) {
+        if (showToast) {
+          showToast("تاريخ إنشاء الطلب غير متاح، تعذر تسجيل الفاتورة.", "error");
+        }
+        return;
+      }
+
       const existingInvoices = await invoiceStorage.getAllInvoices();
-      const alreadyRegistered = existingInvoices.some(inv => inv.orderId === order.id);
-      
-      if (alreadyRegistered) {
+      const existingInvoice = existingInvoices.find(
+        invoice => String(invoice.orderId) === String(order.id)
+      );
+
+      if (existingInvoice) {
+        if (existingInvoice.date !== orderCreatedAt) {
+          await invoiceStorage.saveInvoice({
+            ...existingInvoice,
+            date: orderCreatedAt
+          });
+          if (showToast) {
+            showToast("تم تصحيح تاريخ الفاتورة إلى تاريخ إنشاء الطلب.", "success");
+          }
+          return;
+        }
+
         if (showToast) {
           showToast("هذا الطلب مسجل بالفعل في الفواتير!", "error");
         }
@@ -356,7 +377,7 @@ export default function OrderDetailsModal({
       const invoice = {
         id: `order-${order.id}-${Date.now()}`,
         orderId: order.id,
-        date: new Date().toISOString(),
+        date: orderCreatedAt,
         items: invoiceItems,
         services: [],
         orderType: 'delivery', // 🚚 نوع الطلب
