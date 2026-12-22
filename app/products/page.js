@@ -885,36 +885,34 @@ export default function ProductsPage() {
         }
       });
 
-      const allProductsById = new Map();
-      let pageNumber = 1;
-      let totalPagesFromApi = 1;
+      const allProductsById = new Map(
+        products.map(product => [String(product.id), product])
+      );
 
-      do {
-        const params = new URLSearchParams({
-          all: 'true',
-          per_page: '100',
-          page: String(pageNumber),
-          _t: String(Date.now())
-        });
-        if (selectedVendorId) params.set('vendor_id', selectedVendorId);
+      // الصفحة الحالية والبيانات الموجودة في state ليست طلبًا جديدًا للجرد.
+      // أكمل فقط الصفحات الأخرى لو كانت الصفحة الحالية ضمن pagination.
+      if (!selectedVendorId && totalPages > 1) {
+        for (let missingPage = 1; missingPage <= totalPages; missingPage++) {
+          if (missingPage === page) continue;
 
-        const response = await fetch(`/api/cashier/initial?${params.toString()}`, {
-          credentials: 'include',
-          cache: 'no-store'
-        });
-        if (!response.ok) throw new Error('تعذر جلب كل المنتجات للجرد');
+          const params = new URLSearchParams({
+            all: 'false',
+            per_page: '50',
+            page: String(missingPage),
+            _t: String(Date.now())
+          });
 
-        const data = await response.json();
-        const pageProducts = Array.isArray(data.products) ? data.products : [];
-        const previousCount = allProductsById.size;
-        pageProducts.forEach(product => allProductsById.set(String(product.id), product));
+          const response = await fetch(`/api/cashier/initial?${params.toString()}`, {
+            credentials: 'include',
+            cache: 'no-store'
+          });
+          if (!response.ok) throw new Error('تعذر جلب الصفحات المتبقية للجرد');
 
-        totalPagesFromApi = Math.max(1, Number(data.pagination?.totalPages) || 1);
-        if (selectedVendorId && totalPagesFromApi === 1) break;
-        if (allProductsById.size === previousCount && pageNumber > 1) break;
-        if (pageProducts.length < 100 && pageNumber >= totalPagesFromApi) break;
-        pageNumber++;
-      } while (pageNumber <= totalPagesFromApi);
+          const data = await response.json();
+          const pageProducts = Array.isArray(data.products) ? data.products : [];
+          pageProducts.forEach(product => allProductsById.set(String(product.id), product));
+        }
+      }
 
       const productsForAudit = [...allProductsById.values()];
       const reportRows = [];
@@ -945,6 +943,9 @@ export default function ProductsPage() {
             name: isVariation
               ? `${product.name || 'منتج'}${getVariationLabel(item) ? ` - ${getVariationLabel(item)}` : ''}`
               : product.name || 'منتج بدون اسم',
+            image: isVariation
+              ? (item.image?.src || item.image?.url || product.images?.[0]?.src || '')
+              : (product.images?.[0]?.src || item.image?.src || item.image?.url || ''),
             sku: item.sku || product.sku || '',
             category: product.categories?.map(category => category.name).filter(Boolean).join('، ') || '—',
             status: product.status || '—',
@@ -1296,20 +1297,30 @@ export default function ProductsPage() {
               className="w-full max-w-[1500px] max-h-[95vh] bg-white rounded-2xl shadow-2xl flex flex-col overflow-hidden"
               onClick={event => event.stopPropagation()}
             >
-              <header className="flex items-start justify-between gap-4 p-4 sm:p-6 border-b border-gray-200 bg-slate-50 no-print">
+              <header className="flex items-start justify-between gap-4 p-4 sm:p-6 border-b border-gray-200 bg-gradient-to-r from-slate-50 to-blue-50 no-print">
                 <div>
-                  <h2 id="company-audit-title" className="text-xl sm:text-2xl font-black text-gray-900">
-                    جرد الشركة
-                  </h2>
-                  <p className="text-sm text-gray-600 mt-1">
-                    تقرير شامل — {companyAuditReport.productCount} منتج رئيسي، {companyAuditReport.rowCount} سطر
-                  </p>
+                  <div className="flex items-center gap-3">
+                    <span className="text-3xl" aria-hidden="true">🧾</span>
+                    <div>
+                      <h2 id="company-audit-title" className="text-xl sm:text-2xl font-black text-slate-900">
+                        تقرير جرد الشركة
+                      </h2>
+                      <p className="text-sm text-slate-600 mt-1">
+                        ملخص استثماري للمخزون — {companyAuditReport.productCount} منتج رئيسي، {companyAuditReport.rowCount} سطر مخزون
+                      </p>
+                    </div>
+                  </div>
                 </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => window.print()}
-                    className="bg-slate-800 hover:bg-slate-900 text-white px-4 py-2 rounded-lg text-sm font-bold"
+                    onClick={() => {
+                      document.body.classList.add('company-audit-printing');
+                      const removePrintClass = () => document.body.classList.remove('company-audit-printing');
+                      window.addEventListener('afterprint', removePrintClass, { once: true });
+                      window.print();
+                    }}
+                    className="bg-gradient-to-r from-slate-800 to-blue-800 hover:from-slate-900 hover:to-blue-900 text-white px-4 py-2.5 rounded-xl text-sm font-bold shadow-md"
                   >
                     طباعة / PDF
                   </button>
@@ -1325,13 +1336,18 @@ export default function ProductsPage() {
               </header>
 
               <div className="hidden print:block p-6 pb-2">
-                <h1 className="text-2xl font-black text-center">تقرير جرد الشركة</h1>
-                <p className="text-center text-sm mt-1">
-                  تاريخ التقرير: {new Date(companyAuditReport.generatedAt).toLocaleString('ar-EG')} — {companyAuditReport.productCount} منتج رئيسي، {companyAuditReport.rowCount} سطر
-                </p>
+                <div className="border-b-2 border-slate-900 pb-3">
+                  <h1 className="text-3xl font-black text-center text-slate-900">تقرير جرد الشركة</h1>
+                  <p className="text-center text-sm mt-2 text-slate-700">
+                    تاريخ التقرير: {new Date(companyAuditReport.generatedAt).toLocaleString('ar-EG')}
+                  </p>
+                  <p className="text-center text-xs mt-1 text-slate-600">
+                    {companyAuditReport.productCount} منتج رئيسي — {companyAuditReport.rowCount} سطر مخزون
+                  </p>
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 lg:grid-cols-6 gap-3 p-4 sm:px-6 border-b border-gray-100 no-print">
+              <div className="print-company-summary grid grid-cols-2 lg:grid-cols-6 gap-3 p-4 sm:px-6 border-b border-gray-100">
                 <div className="rounded-xl bg-slate-50 p-3">
                   <p className="text-xs text-slate-700">المنتجات الرئيسية</p>
                   <p className="font-black text-lg">{companyAuditReport.productCount}</p>
@@ -1369,13 +1385,12 @@ export default function ProductsPage() {
               </div>
 
               <div className="overflow-auto flex-1">
-                <table className="min-w-[1250px] w-full text-sm text-right">
-                  <thead className="sticky top-0 bg-slate-100 text-slate-700 z-10">
+                <table className="company-audit-table min-w-[900px] w-full text-sm text-right border-collapse">
+                  <thead className="sticky top-0 bg-slate-900 text-white z-10">
                     <tr>
-                      <th className="px-3 py-3 font-bold">المنتج / المتغير</th>
-                      <th className="px-3 py-3 font-bold">SKU</th>
-                      <th className="px-3 py-3 font-bold">التصنيف</th>
-                      <th className="px-3 py-3 font-bold">الحالة</th>
+                      <th className="px-2 py-3 font-bold w-12">م</th>
+                      <th className="px-3 py-3 font-bold">الصورة</th>
+                      <th className="px-3 py-3 font-bold">المنتج</th>
                       <th className="px-3 py-3 font-bold">الكمية</th>
                       <th className="px-3 py-3 font-bold">سعر البيع</th>
                       <th className="px-3 py-3 font-bold">سعر الشراء</th>
@@ -1384,13 +1399,24 @@ export default function ProductsPage() {
                       <th className="px-3 py-3 font-bold">الربح</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-gray-100">
+                  <tbody className="divide-y divide-slate-200">
                     {companyAuditReport.rows.map((row, index) => (
-                      <tr key={`${row.id}-${index}`} className="hover:bg-slate-50">
-                        <td className="px-3 py-2.5 font-bold text-gray-900">{row.name}</td>
-                        <td className="px-3 py-2.5 whitespace-nowrap text-gray-600">{row.sku || '—'}</td>
-                        <td className="px-3 py-2.5 text-gray-600">{row.category}</td>
-                        <td className="px-3 py-2.5 whitespace-nowrap">{row.status}</td>
+                      <tr key={`${row.id}-${index}`} className={index % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
+                        <td className="px-2 py-2 text-center font-bold text-slate-700">{index + 1}</td>
+                        <td className="px-3 py-2">
+                          {row.image ? (
+                            <img
+                              src={row.image}
+                              alt=""
+                              className="w-14 h-14 object-contain rounded-lg border border-slate-200 bg-white mx-auto"
+                            />
+                          ) : (
+                            <div className="w-14 h-14 rounded-lg border border-dashed border-slate-300 bg-slate-100 flex items-center justify-center text-slate-400 mx-auto">
+                              —
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 font-bold text-slate-900">{row.name}</td>
                         <td className="px-3 py-2.5 whitespace-nowrap">{row.stockQuantity} قطعة</td>
                         <td className="px-3 py-2.5 whitespace-nowrap">
                           {row.sellingPrice > 0 ? formatInventoryCurrency(row.sellingPrice) : 'لسا متكتبش'}
@@ -1429,7 +1455,17 @@ export default function ProductsPage() {
 
         <style jsx global>{`
           @media print {
-            body * {
+            @page {
+              size: landscape;
+              margin: 8mm;
+            }
+            html,
+            body {
+              height: auto !important;
+              overflow: visible !important;
+              background: white !important;
+            }
+            body.company-audit-printing * {
               visibility: hidden;
             }
             #company-audit-overlay,
@@ -1437,8 +1473,12 @@ export default function ProductsPage() {
               visibility: visible;
             }
             #company-audit-overlay {
-              position: absolute !important;
-              inset: 0 !important;
+              position: static !important;
+              display: block !important;
+              width: 100% !important;
+              height: auto !important;
+              min-height: 0 !important;
+              max-height: none !important;
               background: white !important;
               padding: 0 !important;
             }
@@ -1446,23 +1486,91 @@ export default function ProductsPage() {
               max-height: none !important;
               max-width: none !important;
               width: 100% !important;
+              height: auto !important;
               overflow: visible !important;
               box-shadow: none !important;
               border-radius: 0 !important;
+              display: block !important;
             }
             #company-audit-modal .no-print {
               display: none !important;
             }
             #company-audit-modal .overflow-auto {
               overflow: visible !important;
+              max-height: none !important;
+              height: auto !important;
+            }
+            #company-audit-modal .print-company-summary,
+            #company-audit-modal [class*="grid-cols-"] {
+              break-inside: avoid;
+            }
+            #company-audit-modal .print-company-summary {
+              display: grid !important;
+              grid-template-columns: repeat(6, 1fr) !important;
+              gap: 2mm !important;
+              padding: 2mm 0 !important;
+              font-size: 7px !important;
+            }
+            #company-audit-modal .print-company-summary p {
+              margin: 0 !important;
+            }
+            #company-audit-modal .print-company-summary [class*="rounded"] {
+              border: 1px solid #94a3b8;
+              padding: 2mm !important;
             }
             #company-audit-modal table {
               min-width: 0 !important;
-              font-size: 8px !important;
+              width: 100% !important;
+              font-size: 6.5px !important;
+              table-layout: fixed !important;
+              border: 1px solid #334155 !important;
+              border-collapse: collapse !important;
             }
             #company-audit-modal th,
             #company-audit-modal td {
-              padding: 3px !important;
+              padding: 2px 3px !important;
+              border: 1px solid #94a3b8 !important;
+              overflow-wrap: anywhere;
+            }
+            #company-audit-modal tr {
+              break-inside: avoid;
+              page-break-inside: avoid;
+            }
+            #company-audit-modal thead {
+              display: table-header-group;
+            }
+            #company-audit-modal tbody tr:nth-child(even) {
+              background: #f8fafc !important;
+            }
+            #company-audit-modal th {
+              background: #0f172a !important;
+              color: white !important;
+              -webkit-print-color-adjust: exact;
+              print-color-adjust: exact;
+            }
+            #company-audit-modal img {
+              width: 24px !important;
+              height: 24px !important;
+              border: 0 !important;
+            }
+            #company-audit-modal .company-audit-table th:nth-child(1),
+            #company-audit-modal .company-audit-table td:nth-child(1) {
+              width: 4% !important;
+            }
+            #company-audit-modal .company-audit-table th:nth-child(2),
+            #company-audit-modal .company-audit-table td:nth-child(2) {
+              width: 8% !important;
+            }
+            #company-audit-modal .company-audit-table th:nth-child(3),
+            #company-audit-modal .company-audit-table td:nth-child(3) {
+              width: 22% !important;
+            }
+            #company-audit-modal .company-audit-table th:nth-child(n+4) {
+              width: 11% !important;
+            }
+            #company-audit-modal .company-audit-table td:nth-child(n+4) {
+              width: 11% !important;
+              text-align: center;
             }
           }
         `}</style>
